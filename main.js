@@ -1,330 +1,57 @@
-// ===== App State & Settings =====
-const SETTINGS_KEY = 'quakecam:v2';
-const DEFAULTS = {
-  mode: 'both', // japan/global/both
-  updateInterval: 60,
-  videoCount: 6,
-  autoPan: true,
-  bandwidthSaver: true,
-  theme: 'dark', // auto/dark/light
-  density: 'cozy',
-};
+const SETTINGS_KEY='quakecam:v3';
+const DEFAULTS={mode:'both',updateInterval:60,videoCount:6,autoPan:true,bandwidthSaver:true,theme:'dark',density:'cozy',eventMode:true};
+let settings=loadSettings();
+let map=null, quakeMarker=null, quakeCircles=[], cameraMarkers=[], cameraData=[], latestEpicenter=null, lastQuakeKey=null, timer=null, currentCameras=[];
+const JMA_LIST='https://www.jma.go.jp/bosai/quake/data/list.json';
+const USGS_24H='https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day_day.geojson';
+const CAM_CSV='https://docs.google.com/spreadsheets/d/e/2PACX-1vSZuJ9aHJIgGbXgbdu5-6hLA3GcS2zmZjAlygwQj0jHS9jM47tNcCOE89zlIF_JMvTYMefVaQ4z_DJM/pub?gid=345912978&single=true&output=csv';
 
-let settings = loadSettings();
-function loadSettings() {
-  try {
-    const v = JSON.parse(localStorage.getItem(SETTINGS_KEY));
-    return { ...DEFAULTS, ...(v||{}) };
-  } catch { return { ...DEFAULTS }; }
-}
-function saveSettings() {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-  showToast('設定を保存しました');
-  applyTheme();
-}
-function resetSettings() { settings = { ...DEFAULTS }; saveSettings(); bindSettingsUI(); }
+dayjs.locale('ja'); dayjs.extend(window.dayjs_plugin_relativeTime);
+const $=s=>document.querySelector(s); const $$=s=>Array.from(document.querySelectorAll(s));
+function loadSettings(){try{return {...DEFAULTS,...JSON.parse(localStorage.getItem(SETTINGS_KEY)||'{}')}}catch{return {...DEFAULTS}}}
+function saveSettings(){localStorage.setItem(SETTINGS_KEY,JSON.stringify(settings));applyTheme();bindSettingsUI();showToast('設定を保存しました')}
+function resetSettings(){settings={...DEFAULTS};saveSettings()}
+function showToast(msg){const e=$('#toast');e.textContent=msg;e.className='fixed bottom-20 right-4 bg-neutral-800 border border-neutral-700 text-sm rounded px-3 py-2 opacity-100 transition';setTimeout(()=>e.className+=' opacity-0',2200)}
+function magColor(m){if(m>=6)return 'bg-red-900/50 border-red-600';if(m>=5)return 'bg-amber-900/50 border-amber-600';if(m>=4)return 'bg-emerald-900/50 border-emerald-600';return 'bg-neutral-800 border-neutral-700'}
+function km(n){return Math.round(n*10)/10} function toLocal(ts){return dayjs(ts).format('YYYY-MM-DD HH:mm:ss')}
+function haversine(a,b,c,d){const R=6371,r=Math.PI/180,x=(c-a)*r,y=(d-b)*r;const z=Math.sin(x/2)**2+Math.cos(a*r)*Math.cos(c*r)*Math.sin(y/2)**2;return R*2*Math.atan2(Math.sqrt(z),Math.sqrt(1-z))}
+function applyTheme(){document.documentElement.classList.remove('light','dark');document.documentElement.classList.add(settings.theme==='auto'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):settings.theme)}
+function bindSettingsUI(){$('#modeSelect').value=settings.mode;$('#autoPan').checked=settings.autoPan;$('#updateInterval').value=settings.updateInterval;$('#videoCount').value=settings.videoCount;$('#bandwidthSaver').checked=settings.bandwidthSaver;$('#theme').value=settings.theme;$('#density').value=settings.density;$('#eventMode').checked=settings.eventMode;$('#settingsInfo').textContent=`モード: ${settings.mode} / 更新: ${settings.updateInterval}s / カメラ: ${settings.videoCount}`}
 
-// ===== Utilities =====
-const JMA_LIST = 'https://www.jma.go.jp/bosai/quake/data/list.json';
-const USGS_24H = 'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson';
-const CAM_CSV = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vSZuJ9aHJIgGbXgbdu5-6hLA3GcS2zmZjAlygwQj0jHS9jM47tNcCOE89zlIF_JMvTYMefVaQ4z_DJM/pub?gid=345912978&single=true&output=csv';
+$$('.tab-btn').forEach(b=>b.addEventListener('click',()=>{const t=b.dataset.tab;$$('.tab-btn').forEach(x=>x.setAttribute('aria-selected',x===b));['dashboard','feed','cameras','settings'].forEach(id=>$('#tab-'+id).classList.toggle('hidden',id!==t));if(t==='cameras'&&!cameraData.length)loadCameras()}));
+$('#modeSelect').addEventListener('change',()=>{settings.mode=$('#modeSelect').value;saveSettings();fetchAndRender(true)});
+$('#refreshBtn').addEventListener('click',()=>fetchAndRender(true));
+$('#autoPan').addEventListener('change',()=>{settings.autoPan=$('#autoPan').checked;saveSettings()});
+$('#saveSettings').addEventListener('click',()=>{settings.updateInterval=Math.min(300,Math.max(15,parseInt($('#updateInterval').value)||60));settings.videoCount=Math.min(12,Math.max(1,parseInt($('#videoCount').value)||6));settings.bandwidthSaver=$('#bandwidthSaver').checked;settings.theme=$('#theme').value;settings.density=$('#density').value;settings.eventMode=$('#eventMode').checked;saveSettings();fetchAndRender(true)});
+$('#resetSettings').addEventListener('click',resetSettings);
+$('#applyFilter').addEventListener('click',()=>fetchAndRender(true));
+$('#openAllCams').addEventListener('click',()=>{currentCameras.slice(0,settings.videoCount).forEach((c,i)=>{const el=document.querySelector(`[data-cam-index="${i}"]`);if(el)openCamera(c,el)})});
+$('#camSearch').addEventListener('input',()=>{const q=$('#camSearch').value.trim().toLowerCase();renderCameraGrid(!q?cameraData:cameraData.filter(c=>c.name.toLowerCase().includes(q)||(c.tag||'').includes(q)))});
+$('#clearSearch').addEventListener('click',()=>{$('#camSearch').value='';renderCameraGrid(cameraData)});
 
-dayjs.locale('ja');
-dayjs.extend(window.dayjs_plugin_relativeTime);
+function initMap(){if(map)return;map=L.map('map').setView([35,135],settings.mode==='japan'?5:3);L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'&copy; OpenStreetMap'}).addTo(map)}
+function updateMap(epi){initMap();const {lat,lon}=epi;if(settings.autoPan)map.setView([lat,lon],settings.mode==='japan'?7:5);if(quakeMarker)quakeMarker.remove();quakeCircles.forEach(x=>x.remove());quakeCircles=[];cameraMarkers.forEach(x=>x.remove());cameraMarkers=[];
+const icon=L.divIcon({className:'',html:`<div style="width:20px;height:20px;border-radius:50%;background:#ef4444;border:3px solid white;box-shadow:0 0 0 8px rgba(239,68,68,.25)" class="quake-pulse"></div>`,iconSize:[20,20],iconAnchor:[10,10]});quakeMarker=L.marker([lat,lon],{icon}).addTo(map).bindPopup(`<b>${escapeHtml(epi.place||'震源')}</b><br>M${epi.mag??'-'}<br>${toLocal(epi.time)}`).openPopup();[50,100,200].forEach((r,i)=>quakeCircles.push(L.circle([lat,lon],{radius:r*1000,color:['#ef4444','#f59e0b','#60a5fa'][i],weight:1,fill:false,dashArray:'5 5'}).addTo(map)));
+currentCameras.forEach(c=>{const m=L.marker([c.lat,c.lon]).addTo(map).bindPopup(`<b>${escapeHtml(c.name)}</b><br>${km(c.dist)} km`);cameraMarkers.push(m)});$('#mapMeta').textContent=`震源 M${epi.mag??'-'} / ${epi.place||'地点不明'} / 周辺カメラ ${currentCameras.length}台`}
+function escapeHtml(v){return String(v??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
 
-const $ = sel => document.querySelector(sel);
-const $$ = sel => Array.from(document.querySelectorAll(sel));
-function showToast(msg) {
-  const el = $('#toast');
-  el.textContent = msg; el.className = 'fixed bottom-20 right-4 bg-neutral-800 border border-neutral-700 text-sm rounded px-3 py-2 opacity-100 transition';
-  setTimeout(()=> el.className += ' opacity-0', 2200);
-}
-function magColor(m) {
-  if (m >= 6) return 'bg-red-900/40 border-red-700';
-  if (m >= 5) return 'bg-amber-900/40 border-amber-700';
-  if (m >= 4) return 'bg-emerald-900/40 border-emerald-700';
-  return 'bg-neutral-800 border-neutral-700';
-}
-function km(n){ return Math.round(n*10)/10; }
-function toLocal(ts){ return dayjs(ts).format('YYYY-MM-DD HH:mm'); }
+async function fetchJMA(){const res=await fetch(JMA_LIST,{cache:'no-cache'}),arr=await res.json();const items=arr.slice(0,100).map(x=>({source:'Japan',id:x.id,time:x.at,place:x.epi,mag:parseFloat(x.mag)}));if(items[0]){try{const d=await(await fetch(`https://www.jma.go.jp/bosai/quake/data/${items[0].id}.json`,{cache:'no-cache'})).json();const h=d.Body?.Earthquake?.[0]?.Hypocenter;if(h){items[0].lat=parseFloat(h.Lat);items[0].lon=parseFloat(h.Lon)}}catch(e){console.warn('JMA detail',e)}}return items}
+async function fetchUSGS(){const res=await fetch(USGS_24H,{cache:'no-cache'}),g=await res.json();return g.features.map(f=>({source:'Global',id:f.id,time:new Date(f.properties.time).toISOString(),place:f.properties.place,mag:f.properties.mag,lat:f.geometry.coordinates[1],lon:f.geometry.coordinates[0]}))}
+async function fetchAll(){const tasks=[];if(settings.mode!=='global')tasks.push(fetchJMA());if(settings.mode!=='japan')tasks.push(fetchUSGS());const a=(await Promise.all(tasks)).flat();a.sort((x,y)=>new Date(y.time)-new Date(x.time));return a}
+async function loadCameras(){return new Promise(resolve=>Papa.parse(CAM_CSV,{download:true,header:true,complete:r=>{cameraData=r.data.filter(x=>x&&x.url&&x.lat&&x.lon).map(x=>({name:(x.name||'Camera').trim(),url:x.url.trim(),lat:parseFloat(x.lat),lon:parseFloat(x.lon),tag:(x.tag||'').toLowerCase()}));renderCameraGrid(cameraData);resolve(cameraData)}}))}
+function selectNearby(epi){if(!cameraData.length)return[];return cameraData.map(c=>({...c,dist:haversine(epi.lat,epi.lon,c.lat,c.lon)})).sort((a,b)=>a.dist-b.dist).slice(0,settings.videoCount)}
+function cameraCard(cam,index){const el=document.createElement('div');el.className='card p-3';el.innerHTML=`<div class="flex items-center justify-between gap-2"><div class="text-sm font-medium truncate" title="${escapeHtml(cam.name)}">${escapeHtml(cam.name)}</div><span class="pill">${km(cam.dist??0)} km</span></div><div class="mt-2 text-xs text-neutral-400">${cam.lat.toFixed(3)}, ${cam.lon.toFixed(3)}</div><button class="btn text-xs mt-2" data-open>▶ 映像を表示</button><div class="camera-frame mt-2 rounded-xl overflow-hidden" data-cam-index="${index}"></div>`;el.querySelector('[data-open]').addEventListener('click',()=>openCamera(cam,el.querySelector('[data-cam-index]')));return el}
+function openCamera(cam,container){if(container.querySelector('iframe'))return;const iframe=document.createElement('iframe');iframe.src=cam.url;iframe.loading='lazy';iframe.allow='autoplay; fullscreen';iframe.referrerPolicy='no-referrer-when-downgrade';iframe.className='w-full h-full border-0';container.appendChild(iframe)}
+function renderNearbyCameras(epi){if(!cameraData.length){loadCameras().then(()=>renderNearbyCameras(epi));return}currentCameras=selectNearby(epi);$('#camMeta').textContent=`震源から近い順 ${currentCameras.length}台`;const wrap=$('#nearbyCameras');wrap.innerHTML='';currentCameras.forEach((c,i)=>wrap.appendChild(cameraCard(c,i)));const list=$('#nearbyList');list.innerHTML='';currentCameras.slice(0,6).forEach((c,i)=>{const b=document.createElement('button');b.className='w-full text-left text-xs p-2 rounded bg-neutral-900 hover:bg-neutral-800';b.innerHTML=`📹 ${escapeHtml(c.name)} <span class="text-neutral-500">${km(c.dist)} km</span>`;b.onclick=()=>openCamera(c,document.querySelector(`[data-cam-index="${i}"]`));list.appendChild(b)});updateMap(epi)}
+function renderCameraGrid(list){const g=$('#cameraGrid');g.innerHTML='';list.forEach((c,i)=>{const e=c.dist==null?{...c,dist:0}:c;g.appendChild(cameraCard(e,i))})}
+function severity(m){if(m>=6)return['🔴 大規模','border-red-700 bg-red-950/30'];if(m>=5)return['🟠 強い地震','border-amber-700 bg-amber-950/30'];if(m>=4)return['🟡 注目地震','border-yellow-700 bg-yellow-950/20'];return['🔵 通常','border-neutral-700 bg-neutral-900']}
+function renderLatest(all){const latest=all.find(x=>Number.isFinite(x.lat)&&Number.isFinite(x.lon))||all[0];if(!latest)return;$('#latestCard').innerHTML=`<div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"><div><div class="flex items-center gap-2"><span class="pill ${magColor(latest.mag||0)} text-base">M${latest.mag??'-'}</span><span class="text-xs text-neutral-400">${toLocal(latest.time)}（${dayjs(latest.time).fromNow()}）</span></div><div class="text-lg font-semibold mt-2">${escapeHtml(latest.place||'地点情報なし')}</div><div class="text-xs text-neutral-500 mt-1">データ: ${latest.source}</div></div><div class="flex gap-2"><button id="goMap" class="btn">📍 地図</button><button id="goCam" class="btn">🎥 カメラ</button></div></div>`;
+if(Number.isFinite(latest.lat)&&Number.isFinite(latest.lon)){latestEpicenter=latest;renderNearbyCameras(latest)}else{$('#mapMeta').textContent='震源座標を取得できませんでした'}
+const [label,cls]=severity(latest.mag||0);$('#quakeSeverity').textContent=label;$('#quakeSeverity').className='pill '+cls;$('#quakeStats').innerHTML=`<div><span class="text-neutral-500">発生</span><br>${toLocal(latest.time)}</div><div><span class="text-neutral-500">規模</span><br>M${latest.mag??'-'}</div><div><span class="text-neutral-500">震源</span><br>${escapeHtml(latest.place||'不明')}</div>${latest.lat!=null?`<div><span class="text-neutral-500">座標</span><br>${Number(latest.lat).toFixed(3)}, ${Number(latest.lon).toFixed(3)}</div>`:''}`;
+$('#goMap').onclick=()=>{if(latestEpicenter)updateMap(latestEpicenter)};$('#goCam').onclick=()=>{if(latestEpicenter){renderNearbyCameras(latestEpicenter);window.scrollTo({top:document.querySelector('#nearbyCameras').getBoundingClientRect().top+scrollY-80,behavior:'smooth'})}};
+const key=(latest.id||latest.time)+'|'+latest.mag;if(settings.eventMode&&lastQuakeKey&&key!==lastQuakeKey&&(latest.mag||0)>=4){$('#alertBanner').classList.remove('hidden');$('#alertBanner').innerHTML=`<div class="font-semibold">⚠️ 新しい地震を検出</div><div class="mt-1 text-sm">M${latest.mag??'-'} ${escapeHtml(latest.place||'')}</div><div class="text-xs text-neutral-400 mt-1">震源周辺カメラを自動更新しました</div>`;setTimeout(()=>$('#alertBanner').classList.add('hidden'),15000)}lastQuakeKey=key}
+function quakeCard(q){const el=document.createElement('article');el.className='card p-3';el.innerHTML=`<div class="flex items-center justify-between gap-2"><div class="flex items-center gap-2"><span class="pill ${magColor(q.mag||0)}">M${q.mag??'-'}</span><span class="text-xs text-neutral-400">${toLocal(q.time)}</span></div><span class="text-xs text-neutral-500">${q.source}</span></div><div class="text-sm font-medium mt-2">${escapeHtml(q.place||'地点情報なし')}</div><div class="flex gap-2 mt-3"><button class="btn text-xs" data-map>📍 マップ</button><button class="btn text-xs" data-cam>🎥 カメラ</button></div>`;el.querySelector('[data-map]').onclick=()=>{if(q.lat!=null){latestEpicenter=q;renderNearbyCameras(q);$$('.tab-btn').find(b=>b.dataset.tab==='dashboard').click()}};el.querySelector('[data-cam]').onclick=()=>{if(q.lat!=null){latestEpicenter=q;renderNearbyCameras(q);$$('.tab-btn').find(b=>b.dataset.tab==='dashboard').click()}};return el}
+function renderFeed(all){const min=parseFloat($('#minMag').value)||0;const range=$('#timeRange').value;const mins=range==='1h'?60:range==='7d'?10080:1440;const cut=Date.now()-mins*60000;const list=all.filter(q=>(q.mag||0)>=min&&new Date(q.time).getTime()>=cut);$('#feedList').innerHTML='';list.forEach(q=>$('#feedList').appendChild(quakeCard(q)))}
+async function fetchAndRender(){try{$('#lastUpdated').textContent='更新: 取得中…';const all=await fetchAll();renderLatest(all);renderFeed(all);$('#lastUpdated').textContent='更新: '+dayjs().format('HH:mm:ss')}catch(e){console.error(e);showToast('地震データ取得に失敗しました')}finally{clearTimeout(timer);timer=setTimeout(fetchAndRender,Math.max(15,settings.updateInterval)*1000)}}
 
-// ===== Tabs =====
-$$('.tab-btn').forEach(btn=>btn.addEventListener('click', ()=>{
-  const tab = btn.dataset.tab;
-  $$('.tab-btn').forEach(b=>b.setAttribute('aria-selected', b.dataset.tab===tab));
-  ['dashboard','feed','cameras','settings'].forEach(id=>{
-    const s = id===tab ? '' : 'hidden';
-    $(`#tab-${id}`).className = (id===tab? '' : 'hidden ') + $(`#tab-${id}`).className.replace(/^hidden\s*/,'');
-    $(`#tab-${id}`).classList.toggle('hidden', id!==tab);
-  });
-  if (tab==='cameras' && cameraData.length===0) loadCameras();
-}));
-
-// ===== Theme & Density =====
-function applyTheme(){
-  document.documentElement.classList.remove('light','dark');
-  if (settings.theme==='auto') {
-    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    document.documentElement.classList.add(prefersDark?'dark':'light');
-  } else {
-    document.documentElement.classList.add(settings.theme);
-  }
-}
-applyTheme();
-
-// ===== Bind Header Controls =====
-$('#modeSelect').value = settings.mode;
-$('#modeSelect').addEventListener('change', ()=>{ settings.mode = $('#modeSelect').value; saveSettings(); fetchAndRender(); });
-$('#refreshBtn').addEventListener('click', ()=> fetchAndRender(true));
-$('#autoPan').checked = settings.autoPan;
-$('#autoPan').addEventListener('change', ()=>{ settings.autoPan = $('#autoPan').checked; saveSettings(); });
-
-// ===== Settings Tab Bindings =====
-function bindSettingsUI(){
-  $('#updateInterval').value = settings.updateInterval;
-  $('#videoCount').value = settings.videoCount;
-  $('#bandwidthSaver').checked = settings.bandwidthSaver;
-  $('#theme').value = settings.theme;
-  $('#density').value = settings.density;
-  $('#settingsInfo').textContent = `モード: ${settings.mode}, 自動更新: ${settings.updateInterval}s, カメラ: ${settings.videoCount}`;
-}
-$('#saveSettings').addEventListener('click', ()=>{
-  settings.updateInterval = Math.max(15, parseInt($('#updateInterval').value||60));
-  settings.videoCount = Math.max(1, parseInt($('#videoCount').value||6));
-  settings.bandwidthSaver = $('#bandwidthSaver').checked;
-  settings.theme = $('#theme').value;
-  settings.density = $('#density').value;
-  saveSettings();
-});
-$('#resetSettings').addEventListener('click', resetSettings);
-bindSettingsUI();
-
-// ===== Map =====
-let map, marker;
-function initMap(){
-  if (map) return;
-  map = L.map('map').setView([35,135], settings.mode==='japan'?5:2);
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{ attribution: '&copy; OpenStreetMap' }).addTo(map);
-}
-function updateMap(lat, lon){
-  initMap();
-  if (settings.autoPan) map.setView([lat,lon], settings.mode==='japan'?7:4);
-  if (marker) marker.remove();
-  marker = L.marker([lat,lon]).addTo(map);
-}
-
-// ===== Data Fetch (JMA + USGS) =====
-let latestEpicenter = null; // {lat, lon, mag, place, time}
-async function fetchJMA(){
-  const res = await fetch(JMA_LIST, { cache: 'no-cache' });
-  const arr = await res.json();
-  const items = arr.slice(0, 100).map(x=>({
-    source:'Japan', id:x.id, time:x.at, place:x.epi, mag:x.mag
-  }));
-  // 詳細は最新のみ座標取得
-  if (items.length){
-    try {
-      const d = await (await fetch(`https://www.jma.go.jp/bosai/quake/data/${items[0].id}.json`, { cache: 'no-cache' })).json();
-      const e = d.Body?.Earthquake?.[0]?.Hypocenter;
-      if (e){ items[0].lat = e.Lat; items[0].lon = e.Lon; }
-    } catch {}
-  }
-  return items;
-}
-async function fetchUSGS(range='24h'){
-  // シンプルに 24h feed を使用（フィルタはクライアント）
-  const res = await fetch(USGS_24H, { cache: 'no-cache' });
-  const g = await res.json();
-  return g.features.map(f=>({
-    source:'Global',
-    time: new Date(f.properties.time).toISOString(),
-    place: f.properties.place,
-    mag: f.properties.mag,
-    lat: f.geometry.coordinates[1],
-    lon: f.geometry.coordinates[0]
-  }));
-}
-
-async function fetchAll(){
-  const tasks = [];
-  if (settings.mode!== 'global') tasks.push(fetchJMA());
-  if (settings.mode!== 'japan') tasks.push(fetchUSGS());
-  const blocks = await Promise.all(tasks);
-  const all = blocks.flat();
-  // 時刻で降順
-  all.sort((a,b)=> new Date(b.time) - new Date(a.time));
-  return all;
-}
-
-// ===== Cameras (CSV from Google Sheets) =====
-let cameraData = [];
-async function loadCameras(){
-  return new Promise((resolve)=>{
-    Papa.parse(CAM_CSV, { download:true, header:true, complete: res => {
-      cameraData = res.data.filter(r=> r && r.url && r.lat && r.lon).map(r=>({
-        name: r.name?.trim()||'Camera', url: r.url.trim(), lat: parseFloat(r.lat), lon: parseFloat(r.lon), tag: (r.tag||'').toLowerCase()
-      }));
-      renderCameraGrid(cameraData);
-      resolve(cameraData);
-    }});
-  });
-}
-
-function haversine(lat1,lon1,lat2,lon2){
-  const R=6371, toRad = x=>x*Math.PI/180;
-  const dLat = toRad(lat2-lat1), dLon = toRad(lon2-lon1);
-  const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)**2;
-  return R*2*Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-}
-
-function cameraCard(cam, small=false){
-  const density = settings.density==='compact' ? 'p-2' : 'p-3';
-  const base = document.createElement('div');
-  base.className = `card ${density}`;
-  base.innerHTML = `
-    <div class="flex items-center justify-between gap-2">
-      <div class="text-sm font-medium truncate" title="${cam.name}">${cam.name}</div>
-      <button class="btn text-xs" data-open>開く</button>
-    </div>
-    <div class="mt-2 text-xs text-neutral-400">${cam.lat.toFixed(3)}, ${cam.lon.toFixed(3)}</div>
-  `;
-  base.querySelector('[data-open]').addEventListener('click', ()=> openCamera(cam, base));
-  return base;
-}
-
-function openCamera(cam, container){
-  // 帯域セーブ: クリック時にだけ iframe を作成
-  if (container.querySelector('iframe')) return;
-  const iframe = document.createElement('iframe');
-  iframe.src = cam.url;
-  iframe.loading = 'lazy';
-  iframe.allow = 'autoplay; fullscreen';
-  iframe.className = 'w-full aspect-video mt-2 rounded-xl border border-neutral-800';
-  container.appendChild(iframe);
-}
-
-function renderNearbyCameras(epi){
-  if (!cameraData.length){ loadCameras().then(()=> renderNearbyCameras(epi)); return; }
-  const wrap = $('#nearbyCameras');
-  wrap.innerHTML = '';
-  if (!epi) { $('#camMeta').textContent = '震源が未取得'; return; }
-  const sorted = cameraData.map(c=>({ ...c, dist: haversine(epi.lat, epi.lon, c.lat, c.lon) }))
-    .sort((a,b)=>a.dist-b.dist).slice(0, settings.videoCount);
-  $('#camMeta').textContent = `近い順に ${sorted.length} 件（クリックで再生）`;
-  sorted.forEach(c=>{
-    const card = cameraCard(c, true);
-    const d = document.createElement('div');
-    d.className = 'min-w-[240px] w-72';
-    d.appendChild(card);
-    const badge = document.createElement('div');
-    badge.className = 'pill absolute -mt-3 ml-2 bg-neutral-900/80 border-neutral-700';
-    badge.textContent = `${km(c.dist)} km`;
-    d.style.position = 'relative';
-    d.appendChild(badge);
-    wrap.appendChild(d);
-  });
-}
-
-function renderCameraGrid(list){
-  const grid = $('#cameraGrid');
-  grid.innerHTML = '';
-  list.forEach(c=> grid.appendChild(cameraCard(c)) );
-}
-
-// ===== Feed & Dashboard Render =====
-function quakeCard(q){
-  const color = magColor(q.mag||0);
-  const el = document.createElement('article');
-  el.className = 'card p-3 flex flex-col gap-2';
-  el.innerHTML = `
-    <div class="flex items-center justify-between">
-      <div class="flex items-center gap-2">
-        <span class="pill ${color}">M${(q.mag??'-')}</span>
-        <span class="text-xs text-neutral-400">${toLocal(q.time)}（${dayjs(q.time).fromNow()}）</span>
-      </div>
-      <div class="flex gap-2">
-        <button class="btn text-xs" data-map>📍マップ</button>
-        <button class="btn text-xs" data-cam>🎥カメラ</button>
-      </div>
-    </div>
-    <div class="text-sm font-medium">${q.place||'(地点情報なし)'}<span class="ml-2 text-xs text-neutral-400">${q.source}</span></div>
-  `;
-  el.querySelector('[data-map]').addEventListener('click', ()=>{
-    if (q.lat && q.lon) updateMap(q.lat, q.lon);
-    $$('.tab-btn').find(b=>b.dataset.tab==='dashboard').click();
-  });
-  el.querySelector('[data-cam]').addEventListener('click', ()=>{
-    if (q.lat && q.lon) renderNearbyCameras({lat:q.lat, lon:q.lon});
-    $$('.tab-btn').find(b=>b.dataset.tab==='dashboard').click();
-  });
-  return el;
-}
-
-function renderFeed(all){
-  const minMag = parseFloat($('#minMag').value||3.5);
-  const list = all.filter(q=> (q.mag||0) >= minMag);
-  const grid = $('#feedList');
-  grid.innerHTML = '';
-  list.forEach(q=> grid.appendChild(quakeCard(q)) );
-}
-
-function renderLatest(all){
-  const latest = all[0];
-  if (!latest) return;
-  const color = magColor(latest.mag||0);
-  $('#latestCard').innerHTML = `
-    <div class="flex items-center justify-between">
-      <div>
-        <div class="flex items-center gap-2">
-          <span class="pill ${color}">M${(latest.mag??'-')}</span>
-          <span class="text-xs text-neutral-400">${toLocal(latest.time)}（${dayjs(latest.time).fromNow()}）</span>
-        </div>
-        <div class="mt-1 text-sm font-semibold">${latest.place||'(地点情報なし)'} <span class="ml-2 text-xs text-neutral-400">${latest.source}</span></div>
-      </div>
-      <div class="flex gap-2">
-        <button id="goMap" class="btn text-xs">📍マップ</button>
-        <button id="goCam" class="btn text-xs">🎥カメラ</button>
-      </div>
-    </div>`;
-  if (latest.lat && latest.lon){
-    latestEpicenter = { lat: latest.lat, lon: latest.lon, mag: latest.mag, place: latest.place, time: latest.time };
-    updateMap(latestEpicenter.lat, latestEpicenter.lon);
-    renderNearbyCameras(latestEpicenter);
-  }
-  $('#goMap').onclick = ()=> latestEpicenter && updateMap(latestEpicenter.lat, latestEpicenter.lon);
-  $('#goCam').onclick = ()=> latestEpicenter && renderNearbyCameras(latestEpicenter);
-}
-
-// ===== Fetch & loop =====
-let timer = null;
-async function fetchAndRender(manual=false){
-  try {
-    $('#lastUpdated').textContent = '更新: 取得中…';
-    const all = await fetchAll();
-    renderLatest(all);
-    renderFeed(all);
-    $('#lastUpdated').textContent = `更新: ${dayjs().format('HH:mm:ss')}`;
-  } catch (e){
-    console.error(e); showToast('データ取得に失敗しました');
-  } finally {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(fetchAndRender, Math.max(15, settings.updateInterval)*1000);
-  }
-}
-
-// Feed filter
-$('#applyFilter').addEventListener('click', ()=> fetchAndRender(true));
-
-// Camera search
-$('#camSearch').addEventListener('input', ()=>{
-  const q = $('#camSearch').value.trim().toLowerCase();
-  const list = !q ? cameraData : cameraData.filter(c=> c.name.toLowerCase().includes(q) || c.tag?.includes(q));
-  renderCameraGrid(list);
-});
-$('#clearSearch').addEventListener('click', ()=>{ $('#camSearch').value=''; renderCameraGrid(cameraData); });
-
-// Boot
-bindSettingsUI();
-initMap();
-loadCameras();
-fetchAndRender();
+applyTheme();bindSettingsUI();initMap();loadCameras();fetchAndRender();
