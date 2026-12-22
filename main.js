@@ -17,8 +17,10 @@
    - theme / density settings actually do something
    - camera cards show a YouTube thumbnail first and only load the
      iframe when tapped (bandwidth saver ON, the default); with the
-     saver OFF, nearby cameras auto-open instead. A card that is
-     playing keeps playing across re-renders
+     saver OFF, a nearby camera auto-plays only while its card is
+     in the viewport (IntersectionObserver) and returns to the
+     thumbnail when scrolled out. A card the user tapped to play
+     keeps playing across re-renders and is never auto-stopped
    - cameras whose thumbnail returns 404 are treated as ended streams
      and hidden (cards, nearby list, map markers). The 404 is only a
      heuristic for "stream ended": status is kept in memory only and
@@ -152,7 +154,7 @@ if (typeof document !== 'undefined') (() => {
 const SETTINGS_KEY = 'quakecam:v5';
 const OLD_SETTINGS_KEYS = ['quakecam:v4', 'quakecam:v3'];
 // bandwidthSaver: ON (default) = thumbnail + tap to play (light);
-// OFF = nearby cameras auto-open and play.
+// OFF = nearby cameras auto-play while their card is in the viewport.
 const DEFAULTS = { mode: 'both', updateInterval: 60, videoCount: 6, autoPan: true,
   theme: 'dark', density: 'cozy', eventMode: true, bandwidthSaver: true };
 const JMA_LIST = 'https://www.jma.go.jp/bosai/quake/data/list.json';
@@ -226,11 +228,10 @@ function bindSettingsUI() {
   $('#density').value = settings.density;
   $('#eventMode').checked = settings.eventMode;
   $('#bandwidthSaver').checked = settings.bandwidthSaver;
-  $('#openAllCams').textContent = settings.videoCount + '台をまとめて再生';
   const modeLabel = { japan: '国内', global: '海外', both: '両方' }[settings.mode];
   $('#settingsInfo').textContent =
     `モード: ${modeLabel} / 更新: ${settings.updateInterval}秒 / カメラ: ${settings.videoCount}台` +
-    ` / 帯域セーブ: ${settings.bandwidthSaver ? 'ON（タップで再生）' : 'OFF（自動再生）'}`;
+    ` / 帯域セーブ: ${settings.bandwidthSaver ? 'ON（タップで再生）' : 'OFF（画面内に入ったら自動再生）'}`;
 }
 function showToast(msg) {
   const e = $('#toast');
@@ -419,26 +420,22 @@ function nearbyCameras(q, keep) {
   });
   return picked;
 }
-function cameraCard(cam, index) {
-  const el = document.createElement('div');
-  el.className = 'card pad';
-  el.innerHTML =
-    `<div class="row between"><div class="cam-name" title="${esc(cam.name)}">${esc(cam.name)}</div>` +
-    (cam.dist != null ? `<span class="pill">${fmtKm(cam.dist)} km</span>` : '') + `</div>` +
-    `<div class="muted small" style="margin-top:.25rem">${esc(cam.country)} ${esc(cam.category)}` +
-    ` / ${cam.lat.toFixed(3)}, ${cam.lon.toFixed(3)}</div>` +
-    `<div class="camera-frame" data-frame="${index}">` +
-    `<button type="button" class="thumb-btn" data-open aria-label="${esc(cam.name)} の映像を再生">` +
+// Thumbnail button shown before playback (and again after an
+// auto-playing card scrolls out of view). Tapping plays manually.
+function thumbButton(cam, frame) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'thumb-btn';
+  btn.dataset.open = '';
+  btn.setAttribute('aria-label', cam.name + ' の映像を再生');
+  btn.innerHTML =
     (cam.thumbUrl
       ? `<img class="thumb-img" src="${esc(cam.thumbUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
       : '') +
     `<span class="thumb-fallback">📹 ライブ映像</span>` +
     `<span class="play-badge" aria-hidden="true">▶</span>` +
-    `<span class="thumb-label">タップで再生</span>` +
-    `</button></div>` +
-    `<div class="row" style="margin-top:.5rem">` +
-    `<a class="small" href="${esc(cam.url)}" target="_blank" rel="noopener">配信元で開く</a></div>`;
-  const img = el.querySelector('.thumb-img');
+    `<span class="thumb-label">タップで再生</span>`;
+  const img = btn.querySelector('.thumb-img');
   if (img) img.addEventListener('error', async () => {
     // Confirm with a status check before hiding: a plain image error
     // can also be a transient network failure.
@@ -450,14 +447,32 @@ function cameraCard(cam, index) {
       }
     } else img.remove(); // unjudgeable: keep placeholder + tap-to-play
   });
-  el.querySelector('[data-open]').addEventListener('click',
-    () => openCamera(cam, el.querySelector('[data-frame]')));
+  btn.addEventListener('click', () => openCamera(cam, frame, 'manual'));
+  return btn;
+}
+function cameraCard(cam, index) {
+  const el = document.createElement('div');
+  el.className = 'card pad';
+  el.innerHTML =
+    `<div class="row between"><div class="cam-name" title="${esc(cam.name)}">${esc(cam.name)}</div>` +
+    (cam.dist != null ? `<span class="pill">${fmtKm(cam.dist)} km</span>` : '') + `</div>` +
+    `<div class="muted small" style="margin-top:.25rem">${esc(cam.country)} ${esc(cam.category)}` +
+    ` / ${cam.lat.toFixed(3)}, ${cam.lon.toFixed(3)}</div>` +
+    `<div class="camera-frame" data-frame="${index}"></div>` +
+    `<div class="row" style="margin-top:.5rem">` +
+    `<a class="small" href="${esc(cam.url)}" target="_blank" rel="noopener">配信元で開く</a></div>`;
+  const frame = el.querySelector('[data-frame]');
+  frame.appendChild(thumbButton(cam, frame));
   return el;
 }
-function openCamera(cam, frame) {
+// mode: 'manual' = user tapped (kept across re-renders, never
+// auto-stopped); 'auto' = viewport auto-play (saver OFF), stopped
+// again when the card leaves the viewport.
+function openCamera(cam, frame, mode = 'manual') {
   if (!frame || frame.querySelector('iframe')) return;
   frame.textContent = '';
   frame.dataset.playingUrl = cam.url; // restored if the card list is rebuilt
+  frame.dataset.playMode = mode;
   const iframe = document.createElement('iframe');
   iframe.src = cam.embedUrl;
   iframe.loading = 'lazy';
@@ -467,33 +482,61 @@ function openCamera(cam, frame) {
   iframe.title = cam.name;
   frame.appendChild(iframe);
 }
-// URLs currently playing inside a container, so a rebuild can restore them
-// instead of dropping back to thumbnails.
-function collectPlaying(wrap) {
+// Stop playback and return the frame to its thumbnail.
+function closeCamera(cam, frame) {
+  if (!frame || !frame.querySelector('iframe')) return;
+  frame.textContent = '';
+  delete frame.dataset.playingUrl;
+  delete frame.dataset.playMode;
+  frame.appendChild(thumbButton(cam, frame));
+}
+// URLs currently playing inside a container (optionally only one play
+// mode), so a rebuild can restore them instead of dropping to thumbs.
+function collectPlaying(wrap, mode) {
   return new Set(Array.from(wrap.querySelectorAll('[data-frame]'))
+    .filter(f => !mode || f.dataset.playMode === mode)
     .map(f => f.dataset.playingUrl).filter(Boolean));
 }
 function restorePlaying(wrap, cams, playing) {
   if (!playing.size) return;
   cams.forEach((c, i) => {
     if (playing.has(c.url)) {
-      openCamera(c, wrap.querySelector(`[data-frame="${i}"]`));
+      openCamera(c, wrap.querySelector(`[data-frame="${i}"]`), 'manual');
     }
   });
 }
+// Bandwidth saver OFF: auto-play a nearby card only while it is in the
+// viewport. Starts once a quarter of the card is visible, stops (back
+// to thumbnail) when it has fully left, so off-screen cards never
+// stream. Manually tapped cards are left alone. The observer is
+// re-armed on every nearby rebuild; an unchanged set keeps the old
+// observer (and its playing cards) untouched.
+let autoObserver = null;
+function setupAutoPlay(wrap, cams) {
+  if (autoObserver) { autoObserver.disconnect(); autoObserver = null; }
+  if (settings.bandwidthSaver || typeof IntersectionObserver === 'undefined') return;
+  autoObserver = new IntersectionObserver(entries => {
+    entries.forEach(en => {
+      const frame = en.target;
+      const cam = cams[Number(frame.dataset.frame)];
+      if (!cam) return;
+      if (en.intersectionRatio >= 0.25) openCamera(cam, frame, 'auto');
+      else if (en.intersectionRatio === 0 && frame.dataset.playMode === 'auto') {
+        closeCamera(cam, frame);
+      }
+    });
+  }, { root: null, rootMargin: '0px', threshold: [0, 0.25] });
+  wrap.querySelectorAll('[data-frame]').forEach(f => autoObserver.observe(f));
+}
 let currentNearby = [];
-// Set when the saver is switched ON: the next nearby rebuild returns
-// auto-playing cards to thumbnails instead of restoring them.
-let dropPlayingOnce = false;
 function renderNearby(q, isNewSelection) {
   if (!camerasLoaded) { loadCameras().then(() => renderNearby(q, isNewSelection)); return; }
-  const playingNow = dropPlayingOnce ? new Set() : collectPlaying($('#nearbyCameras'));
+  const playingNow = collectPlaying($('#nearbyCameras'));
   currentNearby = nearbyCameras(q, playingNow);
   $('#camMeta').textContent = hasCoord(q)
     ? `震源から近い順 ${currentNearby.length}台（表示可能 ${visibleCount()}台 / 全${cameraData.length}台` +
       (endedCount() ? `、配信終了 ${endedCount()}台を非表示` : '') + '）'
     : '震源座標がないため周辺カメラを表示できません';
-  $('#openAllCams').textContent = currentNearby.length + '台をまとめて再生';
   const sig = quakeKey(q) + '|' + currentNearby.map(c => c.url).join(',');
   if (sig !== rendered.nearby) {
     // Only rebuild when the quake or camera set actually changed,
@@ -501,17 +544,15 @@ function renderNearby(q, isNewSelection) {
     // cards that were playing are restored instead of returning to thumbs.
     rendered.nearby = sig;
     const wrap = $('#nearbyCameras');
-    const playing = dropPlayingOnce ? new Set() : collectPlaying(wrap);
-    dropPlayingOnce = false;
+    // Only manually tapped cards are restored as playing. Auto-play
+    // cards start from thumbnails and the observer below starts the
+    // ones actually in the viewport (also covers saver OFF -> ON:
+    // auto cards return to thumbnails, tapped cards keep playing).
+    const playing = collectPlaying(wrap, 'manual');
     wrap.innerHTML = '';
     currentNearby.forEach((c, i) => wrap.appendChild(cameraCard(c, i)));
     restorePlaying(wrap, currentNearby, playing);
-    if (!settings.bandwidthSaver) {
-      // Saver OFF: auto-open every nearby camera (ended ones are
-      // already filtered out of currentNearby).
-      currentNearby.forEach((c, i) =>
-        openCamera(c, wrap.querySelector(`[data-frame="${i}"]`)));
-    }
+    setupAutoPlay(wrap, currentNearby);
     const list = $('#nearbyList');
     list.innerHTML = '';
     currentNearby.forEach((c, i) => {
@@ -520,7 +561,7 @@ function renderNearby(q, isNewSelection) {
       b.innerHTML = `📹 ${esc(c.name)} <span class="muted">${fmtKm(c.dist)} km</span>`;
       b.onclick = () => {
         const frame = document.querySelector(`#nearbyCameras [data-frame="${i}"]`);
-        openCamera(c, frame);
+        openCamera(c, frame, 'manual');
         frame?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       };
       list.appendChild(b);
@@ -705,16 +746,13 @@ $('#saveSettings').addEventListener('click', () => {
   settings.theme = $('#theme').value;
   settings.density = $('#density').value;
   settings.eventMode = $('#eventMode').checked;
-  const saverWas = settings.bandwidthSaver;
   settings.bandwidthSaver = $('#bandwidthSaver').checked;
-  if (settings.bandwidthSaver && !saverWas) dropPlayingOnce = true;
   rendered.nearby = ''; // camera count / saver may have changed
   persistSettings(true);
   if (selected) renderSelected(selected, false);
   fetchAndRender();
 });
 $('#resetSettings').addEventListener('click', () => {
-  if (!settings.bandwidthSaver) dropPlayingOnce = true; // back to default ON
   settings = { ...DEFAULTS };
   rendered.nearby = ''; rendered.latest = '';
   persistSettings(true);
@@ -724,10 +762,6 @@ $('#resetSettings').addEventListener('click', () => {
 $('#applyFilter').addEventListener('click', renderFeed);
 $('#timeRange').addEventListener('change', renderFeed);
 $('#minMag').addEventListener('change', renderFeed);
-$('#openAllCams').addEventListener('click', () => {
-  currentNearby.forEach((c, i) =>
-    openCamera(c, document.querySelector(`#nearbyCameras [data-frame="${i}"]`)));
-});
 $('#camSearch').addEventListener('input', () => {
   const q = $('#camSearch').value.trim().toLowerCase();
   renderCameraGrid(!q ? cameraData
