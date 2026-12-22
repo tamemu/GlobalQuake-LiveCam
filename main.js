@@ -14,7 +14,16 @@
      uses a real 7-day USGS feed
    - YouTube /live/ and /watch URLs are converted to /embed/, with a
      plain link as fallback
-   - theme / density / bandwidth-saver settings actually do something */
+   - theme / density settings actually do something
+   - camera cards show a YouTube thumbnail first and only load the
+     iframe when tapped (bandwidth saver ON, the default); with the
+     saver OFF, nearby cameras auto-open instead. A card that is
+     playing keeps playing across re-renders
+   - cameras whose thumbnail returns 404 are treated as ended streams
+     and hidden (cards, nearby list, map markers). The 404 is only a
+     heuristic for "stream ended": status is kept in memory only and
+     re-probed on auto-refresh, so a camera hidden by mistake comes
+     back on its own. Non-YouTube cameras cannot be judged and stay. */
 
 /* ---------- pure helpers (also unit-tested under Node) ---------- */
 
@@ -59,27 +68,46 @@ function normalizeCameras(rows) {
     const country = (x.country || '').trim();
     const category = (x.category || x.tag || '').trim();
     return {
-      name, url, embedUrl: toEmbedUrl(url), lat, lon, country, category,
+      name, url, embedUrl: toEmbedUrl(url), thumbUrl: thumbnailUrl(url),
+      lat, lon, country, category,
       tag: (country + ' ' + category).toLowerCase(),
     };
   }).filter(Boolean);
 }
 
-// YouTube live/watch/shorts/short-link -> embeddable URL; others unchanged.
-function toEmbedUrl(url) {
+// YouTube video ID from live/watch/shorts/embed/short-link URLs, else null.
+function youtubeId(url) {
   try {
     const u = new URL(url);
     const host = u.hostname.replace(/^www\.|^m\./, '');
-    let id = null;
-    if (host === 'youtu.be') id = u.pathname.slice(1);
-    else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
-      const m = u.pathname.match(/^\/(?:live|embed|shorts|v)\/([\w-]{6,})/);
-      if (m) id = m[1];
-      else if (u.pathname === '/watch') id = u.searchParams.get('v');
+    if (host === 'youtu.be') {
+      const id = u.pathname.slice(1).split('/')[0];
+      return /^[\w-]{6,}$/.test(id) ? id : null;
     }
-    if (id) return 'https://www.youtube.com/embed/' + id + '?autoplay=1&mute=1&playsinline=1';
-    return url;
-  } catch { return url; }
+    if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+      const m = u.pathname.match(/^\/(?:live|embed|shorts|v)\/([\w-]{6,})/);
+      if (m) return m[1];
+      if (u.pathname === '/watch') {
+        const id = u.searchParams.get('v');
+        return id && /^[\w-]{6,}$/.test(id) ? id : null;
+      }
+    }
+    return null;
+  } catch { return null; }
+}
+
+// YouTube live/watch/shorts/short-link -> embeddable URL; others unchanged.
+function toEmbedUrl(url) {
+  const id = youtubeId(url);
+  return id
+    ? 'https://www.youtube.com/embed/' + id + '?autoplay=1&mute=1&playsinline=1'
+    : url;
+}
+
+// Thumbnail shown before playback; null for non-YouTube cameras.
+function thumbnailUrl(url) {
+  const id = youtubeId(url);
+  return id ? 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg' : null;
 }
 
 // JMA list "cod": "+35.9+136.6-10000/" -> lat/lon/depth(km, negative = below)
@@ -98,6 +126,15 @@ function intensityLabel(maxi) {
   return map[String(maxi || '').trim()] || '';
 }
 
+// Thumbnail HTTP status -> stream state. Only a definite 404 counts as
+// ended; network errors / other statuses are 'unknown' and stay visible,
+// so being offline never hides every camera.
+function classifyThumbStatus(status) {
+  if (status === 404) return 'dead';
+  if (status >= 200 && status < 300) return 'ok';
+  return 'unknown';
+}
+
 function haversineKm(a, b, c, d) {
   const R = 6371, r = Math.PI / 180, x = (c - a) * r, y = (d - b) * r;
   const z = Math.sin(x / 2) ** 2 + Math.cos(a * r) * Math.cos(c * r) * Math.sin(y / 2) ** 2;
@@ -105,16 +142,19 @@ function haversineKm(a, b, c, d) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseCSV, normalizeCameras, toEmbedUrl, parseCod, intensityLabel, haversineKm };
+  module.exports = { parseCSV, normalizeCameras, youtubeId, toEmbedUrl, thumbnailUrl, classifyThumbStatus,
+    parseCod, intensityLabel, haversineKm };
 }
 
 /* ---------- browser app ---------- */
 if (typeof document !== 'undefined') (() => {
 
-const SETTINGS_KEY = 'quakecam:v4';
-const OLD_SETTINGS_KEY = 'quakecam:v3';
+const SETTINGS_KEY = 'quakecam:v5';
+const OLD_SETTINGS_KEYS = ['quakecam:v4', 'quakecam:v3'];
+// bandwidthSaver: ON (default) = thumbnail + tap to play (light);
+// OFF = nearby cameras auto-open and play.
 const DEFAULTS = { mode: 'both', updateInterval: 60, videoCount: 6, autoPan: true,
-  bandwidthSaver: true, theme: 'dark', density: 'cozy', eventMode: true };
+  theme: 'dark', density: 'cozy', eventMode: true, bandwidthSaver: true };
 const JMA_LIST = 'https://www.jma.go.jp/bosai/quake/data/list.json';
 const JMA_DETAIL = 'https://www.jma.go.jp/bosai/quake/data/';
 const USGS_WEEK = 'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson';
@@ -126,6 +166,10 @@ let cameraData = [], camerasLoaded = false, camerasLoading = null;
 let allQuakes = [], selected = null, followLatest = true;
 let lastSeenKey = null, timer = null, toastTimer = null;
 let rendered = { latest: '', nearby: '', feed: '', grid: '', map: '' };
+// Thumbnail probe results by camera URL: 'ok' | 'dead' | 'unknown'.
+// In-memory only (never persisted), re-probed on auto-refresh.
+const thumbStatus = new Map();
+let probing = null, lastFullProbe = 0;
 const tsunamiCache = new Map();
 
 const $ = s => document.querySelector(s);
@@ -150,8 +194,16 @@ const hasCoord = q => q && Number.isFinite(q.lat) && Number.isFinite(q.lon);
 /* settings */
 function loadSettings() {
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY) || localStorage.getItem(OLD_SETTINGS_KEY);
-    return { ...DEFAULTS, ...JSON.parse(raw || '{}') };
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) return { ...DEFAULTS, ...JSON.parse(raw) };
+    // Migrating from v4/v3: keep the other settings, but start the
+    // (revived) bandwidth saver at its default ON once, whatever an
+    // old saved value says. Turning it OFF afterwards persists in v5.
+    for (const key of OLD_SETTINGS_KEYS) {
+      const old = localStorage.getItem(key);
+      if (old) return { ...DEFAULTS, ...JSON.parse(old), bandwidthSaver: true };
+    }
+    return { ...DEFAULTS };
   } catch { return { ...DEFAULTS }; }
 }
 function persistSettings(notify) {
@@ -170,15 +222,15 @@ function bindSettingsUI() {
   $('#autoPan').checked = settings.autoPan;
   $('#updateInterval').value = settings.updateInterval;
   $('#videoCount').value = settings.videoCount;
-  $('#bandwidthSaver').checked = settings.bandwidthSaver;
   $('#theme').value = settings.theme;
   $('#density').value = settings.density;
   $('#eventMode').checked = settings.eventMode;
-  $('#openAllCams').textContent = settings.videoCount + '台を表示';
+  $('#bandwidthSaver').checked = settings.bandwidthSaver;
+  $('#openAllCams').textContent = settings.videoCount + '台をまとめて再生';
   const modeLabel = { japan: '国内', global: '海外', both: '両方' }[settings.mode];
   $('#settingsInfo').textContent =
     `モード: ${modeLabel} / 更新: ${settings.updateInterval}秒 / カメラ: ${settings.videoCount}台` +
-    ` / 帯域セーブ: ${settings.bandwidthSaver ? 'ON' : 'OFF'}`;
+    ` / 帯域セーブ: ${settings.bandwidthSaver ? 'ON（タップで再生）' : 'OFF（自動再生）'}`;
 }
 function showToast(msg) {
   const e = $('#toast');
@@ -251,10 +303,12 @@ function loadCameras() {
   if (camerasLoaded) return Promise.resolve(cameraData);
   if (camerasLoading) return camerasLoading;
   camerasLoading = fetchText(CAM_CSV)
-    .then(text => {
+    .then(async text => {
       cameraData = normalizeCameras(parseCSV(text));
+      // Judge ended streams before the first render so dead cards
+      // never flash on screen. Probe failures stay visible.
+      await probeCameras(cameraData, true);
       camerasLoaded = true;
-      $('#cameraMeta').textContent = '全' + cameraData.length + '台';
       renderCameraGrid(cameraData, '');
       return cameraData;
     })
@@ -266,6 +320,55 @@ function loadCameras() {
     })
     .finally(() => { camerasLoading = null; });
   return camerasLoading;
+}
+
+/* ended-stream detection via thumbnail 404 (see header comment) */
+async function probeOne(cam) {
+  if (!cam.thumbUrl) return 'unknown'; // non-YouTube: cannot judge, keep shown
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 6000);
+  try {
+    const res = await fetch(cam.thumbUrl,
+      { method: 'HEAD', cache: 'no-cache', signal: ctl.signal });
+    return classifyThumbStatus(res.status);
+  } catch { return 'unknown'; } finally { clearTimeout(t); }
+}
+// Probe the given cameras; resolves true if any status changed.
+function probeCameras(cams, isFull) {
+  if (probing) return probing;
+  probing = (async () => {
+    let changed = false;
+    await Promise.all(cams.map(async c => {
+      if (!c.thumbUrl) return;
+      const st = await probeOne(c);
+      if (thumbStatus.get(c.url) !== st) { thumbStatus.set(c.url, st); changed = true; }
+    }));
+    if (isFull) lastFullProbe = Date.now();
+    return changed;
+  })().finally(() => { probing = null; });
+  return probing;
+}
+const isEnded = cam => thumbStatus.get(cam.url) === 'dead';
+// Visible = not judged ended, or explicitly kept (currently playing).
+const isVisibleCam = (cam, keep) => !isEnded(cam) || (keep && keep.has(cam.url));
+const visibleCount = () => cameraData.filter(c => !isEnded(c)).length;
+const endedCount = () => cameraData.length - visibleCount();
+// Re-judge on auto-refresh: dead/unknown every cycle (so a camera hidden
+// by mistake returns), everything again after 10 minutes (so a stream
+// that ends while the page is open eventually disappears too).
+async function reprobeCameras() {
+  if (!camerasLoaded || probing) return;
+  const full = Date.now() - lastFullProbe > 10 * 60000;
+  const targets = full ? cameraData
+    : cameraData.filter(c => c.thumbUrl && thumbStatus.get(c.url) !== 'ok');
+  if (!targets.length) return;
+  if (await probeCameras(targets, full)) refreshCameraViews();
+}
+function refreshCameraViews() {
+  const q = $('#camSearch').value.trim().toLowerCase();
+  renderCameraGrid(!q ? cameraData
+    : cameraData.filter(c => c.name.toLowerCase().includes(q) || c.tag.includes(q)), q);
+  if (selected) renderNearby(selected, false);
 }
 
 /* map */
@@ -303,12 +406,18 @@ function updateMap(q, cams, isNewSelection) {
 }
 
 /* cameras */
-function nearbyCameras(q) {
+function nearbyCameras(q, keep) {
   if (!hasCoord(q)) return [];
-  return cameraData
+  const sorted = cameraData
     .map(c => ({ ...c, dist: haversineKm(q.lat, q.lon, c.lat, c.lon) }))
-    .sort((a, b) => a.dist - b.dist)
-    .slice(0, settings.videoCount);
+    .sort((a, b) => a.dist - b.dist);
+  const picked = sorted.filter(c => isVisibleCam(c, keep)).slice(0, settings.videoCount);
+  // A playing card never disappears, even if it was just judged ended
+  // or falls outside the nearest-N after filtering.
+  sorted.forEach(c => {
+    if (keep && keep.has(c.url) && !picked.some(x => x.url === c.url)) picked.push(c);
+  });
+  return picked;
 }
 function cameraCard(cam, index) {
   const el = document.createElement('div');
@@ -318,9 +427,29 @@ function cameraCard(cam, index) {
     (cam.dist != null ? `<span class="pill">${fmtKm(cam.dist)} km</span>` : '') + `</div>` +
     `<div class="muted small" style="margin-top:.25rem">${esc(cam.country)} ${esc(cam.category)}` +
     ` / ${cam.lat.toFixed(3)}, ${cam.lon.toFixed(3)}</div>` +
-    `<div class="row" style="margin-top:.5rem"><button class="btn small" data-open>▶ 映像を表示</button>` +
-    `<a class="small" href="${esc(cam.url)}" target="_blank" rel="noopener">配信元で開く</a></div>` +
-    `<div class="camera-frame" data-frame="${index}">映像はまだ開いていません</div>`;
+    `<div class="camera-frame" data-frame="${index}">` +
+    `<button type="button" class="thumb-btn" data-open aria-label="${esc(cam.name)} の映像を再生">` +
+    (cam.thumbUrl
+      ? `<img class="thumb-img" src="${esc(cam.thumbUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+      : '') +
+    `<span class="thumb-fallback">📹 ライブ映像</span>` +
+    `<span class="play-badge" aria-hidden="true">▶</span>` +
+    `<span class="thumb-label">タップで再生</span>` +
+    `</button></div>` +
+    `<div class="row" style="margin-top:.5rem">` +
+    `<a class="small" href="${esc(cam.url)}" target="_blank" rel="noopener">配信元で開く</a></div>`;
+  const img = el.querySelector('.thumb-img');
+  if (img) img.addEventListener('error', async () => {
+    // Confirm with a status check before hiding: a plain image error
+    // can also be a transient network failure.
+    const st = await probeOne(cam);
+    if (st === 'dead') {
+      if (thumbStatus.get(cam.url) !== 'dead') {
+        thumbStatus.set(cam.url, 'dead');
+        refreshCameraViews();
+      }
+    } else img.remove(); // unjudgeable: keep placeholder + tap-to-play
+  });
   el.querySelector('[data-open]').addEventListener('click',
     () => openCamera(cam, el.querySelector('[data-frame]')));
   return el;
@@ -328,6 +457,7 @@ function cameraCard(cam, index) {
 function openCamera(cam, frame) {
   if (!frame || frame.querySelector('iframe')) return;
   frame.textContent = '';
+  frame.dataset.playingUrl = cam.url; // restored if the card list is rebuilt
   const iframe = document.createElement('iframe');
   iframe.src = cam.embedUrl;
   iframe.loading = 'lazy';
@@ -337,21 +467,51 @@ function openCamera(cam, frame) {
   iframe.title = cam.name;
   frame.appendChild(iframe);
 }
+// URLs currently playing inside a container, so a rebuild can restore them
+// instead of dropping back to thumbnails.
+function collectPlaying(wrap) {
+  return new Set(Array.from(wrap.querySelectorAll('[data-frame]'))
+    .map(f => f.dataset.playingUrl).filter(Boolean));
+}
+function restorePlaying(wrap, cams, playing) {
+  if (!playing.size) return;
+  cams.forEach((c, i) => {
+    if (playing.has(c.url)) {
+      openCamera(c, wrap.querySelector(`[data-frame="${i}"]`));
+    }
+  });
+}
 let currentNearby = [];
+// Set when the saver is switched ON: the next nearby rebuild returns
+// auto-playing cards to thumbnails instead of restoring them.
+let dropPlayingOnce = false;
 function renderNearby(q, isNewSelection) {
   if (!camerasLoaded) { loadCameras().then(() => renderNearby(q, isNewSelection)); return; }
-  currentNearby = nearbyCameras(q);
+  const playingNow = dropPlayingOnce ? new Set() : collectPlaying($('#nearbyCameras'));
+  currentNearby = nearbyCameras(q, playingNow);
   $('#camMeta').textContent = hasCoord(q)
-    ? `震源から近い順 ${currentNearby.length}台（全${cameraData.length}台）`
+    ? `震源から近い順 ${currentNearby.length}台（表示可能 ${visibleCount()}台 / 全${cameraData.length}台` +
+      (endedCount() ? `、配信終了 ${endedCount()}台を非表示` : '') + '）'
     : '震源座標がないため周辺カメラを表示できません';
+  $('#openAllCams').textContent = currentNearby.length + '台をまとめて再生';
   const sig = quakeKey(q) + '|' + currentNearby.map(c => c.url).join(',');
   if (sig !== rendered.nearby) {
     // Only rebuild when the quake or camera set actually changed,
-    // so opened iframes survive auto-refresh.
+    // so opened iframes survive auto-refresh. If a rebuild does happen,
+    // cards that were playing are restored instead of returning to thumbs.
     rendered.nearby = sig;
     const wrap = $('#nearbyCameras');
+    const playing = dropPlayingOnce ? new Set() : collectPlaying(wrap);
+    dropPlayingOnce = false;
     wrap.innerHTML = '';
     currentNearby.forEach((c, i) => wrap.appendChild(cameraCard(c, i)));
+    restorePlaying(wrap, currentNearby, playing);
+    if (!settings.bandwidthSaver) {
+      // Saver OFF: auto-open every nearby camera (ended ones are
+      // already filtered out of currentNearby).
+      currentNearby.forEach((c, i) =>
+        openCamera(c, wrap.querySelector(`[data-frame="${i}"]`)));
+    }
     const list = $('#nearbyList');
     list.innerHTML = '';
     currentNearby.forEach((c, i) => {
@@ -365,23 +525,24 @@ function renderNearby(q, isNewSelection) {
       };
       list.appendChild(b);
     });
-    if (!settings.bandwidthSaver) { // saver OFF: open videos automatically
-      currentNearby.forEach((c, i) =>
-        openCamera(c, document.querySelector(`#nearbyCameras [data-frame="${i}"]`)));
-    }
   }
   updateMap(q, currentNearby, isNewSelection);
 }
 function renderCameraGrid(list, query) {
-  const sig = query + '|' + list.map(c => c.url).join(',');
+  const g = $('#cameraGrid');
+  const playing = collectPlaying(g);
+  const visible = list.filter(c => isVisibleCam(c, playing));
+  const hidden = list.length - visible.length;
+  const sig = query + '|' + visible.map(c => c.url).join(',');
   if (sig === rendered.grid) return;
   rendered.grid = sig;
-  const g = $('#cameraGrid');
   g.innerHTML = '';
-  list.forEach((c, i) => g.appendChild(cameraCard(c, i)));
-  $('#cameraMeta').textContent = query
-    ? `「${query}」: ${list.length}台 / 全${cameraData.length}台`
-    : '全' + cameraData.length + '台';
+  visible.forEach((c, i) => g.appendChild(cameraCard(c, i)));
+  restorePlaying(g, visible, playing);
+  $('#cameraMeta').textContent =
+    (query ? `「${query}」: ${visible.length}台` : `表示中 ${visible.length}台`) +
+    ` / 全${cameraData.length}台` +
+    (hidden ? `（配信終了 ${hidden}台を非表示）` : '');
 }
 
 /* quakes */
@@ -510,6 +671,7 @@ async function fetchAndRender() {
     else renderSelected(selected, false);
   }
   renderFeed();
+  reprobeCameras(); // ended-stream re-judgement (async, re-renders on change)
   $('#lastUpdated').textContent = '更新: ' +
     new Intl.DateTimeFormat('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date()) +
     (failed.length ? `（${failed.join('・')}取得失敗）` : '');
@@ -540,16 +702,19 @@ $('#autoPan').addEventListener('change', () => {
 $('#saveSettings').addEventListener('click', () => {
   settings.updateInterval = Math.min(300, Math.max(15, parseInt($('#updateInterval').value) || 60));
   settings.videoCount = Math.min(12, Math.max(1, parseInt($('#videoCount').value) || 6));
-  settings.bandwidthSaver = $('#bandwidthSaver').checked;
   settings.theme = $('#theme').value;
   settings.density = $('#density').value;
   settings.eventMode = $('#eventMode').checked;
-  rendered.nearby = ''; // camera count / auto-open may have changed
+  const saverWas = settings.bandwidthSaver;
+  settings.bandwidthSaver = $('#bandwidthSaver').checked;
+  if (settings.bandwidthSaver && !saverWas) dropPlayingOnce = true;
+  rendered.nearby = ''; // camera count / saver may have changed
   persistSettings(true);
   if (selected) renderSelected(selected, false);
   fetchAndRender();
 });
 $('#resetSettings').addEventListener('click', () => {
+  if (!settings.bandwidthSaver) dropPlayingOnce = true; // back to default ON
   settings = { ...DEFAULTS };
   rendered.nearby = ''; rendered.latest = '';
   persistSettings(true);

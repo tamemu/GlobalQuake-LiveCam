@@ -62,7 +62,7 @@
           <div class="card-title">震源周辺ライブカメラ</div>
           <div id="camMeta" class="muted small">--</div>
         </div>
-        <button id="openAllCams" class="btn small">表示する</button>
+        <button id="openAllCams" class="btn small">まとめて再生</button>
       </div>
       <div id="nearbyCameras" class="grid-cards"></div>
     </div>
@@ -110,8 +110,8 @@
           <div class="card-title">データ</div>
           <label class="setting">自動更新（秒）<input id="updateInterval" type="number" min="15" max="300" class="w-num" /></label>
           <label class="setting">カメラ表示数<input id="videoCount" type="number" min="1" max="12" class="w-num" /></label>
-          <label class="setting">帯域セーブ（映像は手動で開く）<input id="bandwidthSaver" type="checkbox" /></label>
           <label class="setting">地震発生モード（新着を通知）<input id="eventMode" type="checkbox" /></label>
+          <label class="setting">帯域セーブ（ON: サムネイル表示・タップで再生 / OFF: 周辺カメラを自動再生）<input id="bandwidthSaver" type="checkbox" /></label>
         </div>
       </div>
       <div class="row">
@@ -119,7 +119,7 @@
         <button id="resetSettings" class="btn">既定に戻す</button>
       </div>
       <div id="settingsInfo" class="muted small"></div>
-      <div class="muted small">データ: 気象庁 地震情報 / USGS Earthquake Catalog / ライブカメラ一覧（Google スプレッドシート公開CSV）。映像は各配信元の埋め込みで、開けない場合は「配信元で開く」リンクを使ってください。</div>
+      <div class="muted small">データ: 気象庁 地震情報 / USGS Earthquake Catalog / ライブカメラ一覧（Google スプレッドシート公開CSV）。カメラは帯域セーブON（既定）でサムネイル表示・タップで再生、OFFで震源周辺カメラを自動再生します。配信が終わっているとみられるカメラ（サムネイル404が目安）は表示しません。映像は各配信元の埋め込みで、開けない場合は「配信元で開く」リンクを使ってください。</div>
     </div>
   </section>
 </main>

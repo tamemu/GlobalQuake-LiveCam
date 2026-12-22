@@ -73,6 +73,21 @@ input[type=checkbox]{accent-color:#a3a3a3;width:1rem;height:1rem}
 .camera-frame{aspect-ratio:16/9;background:#090909;border-radius:.75rem;overflow:hidden;margin-top:.5rem;
   display:flex;align-items:center;justify-content:center;color:#737373;font-size:.8rem}
 .camera-frame iframe{width:100%;height:100%;border:0}
+/* thumbnail first, tap to play */
+.thumb-btn{position:relative;width:100%;height:100%;padding:0;border:0;cursor:pointer;
+  background:#111;color:#d4d4d4;font:inherit;display:block}
+.thumb-btn:focus-visible{outline:2px solid #60a5fa;outline-offset:-2px}
+.thumb-img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.thumb-fallback{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  font-size:.85rem;color:#a3a3a3;background:linear-gradient(135deg,#1c1c1c,#0d0d0d)}
+.play-badge{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+  width:3.2rem;height:3.2rem;border-radius:50%;display:flex;align-items:center;justify-content:center;
+  background:rgba(0,0,0,.62);border:2px solid rgba(255,255,255,.85);color:#fff;
+  font-size:1.25rem;padding-left:.2rem;transition:.15s}
+.thumb-btn:hover .play-badge,.thumb-btn:focus-visible .play-badge{
+  background:rgba(220,38,38,.85);transform:translate(-50%,-50%) scale(1.08)}
+.thumb-label{position:absolute;left:.5rem;bottom:.5rem;padding:.15rem .55rem;border-radius:999px;
+  background:rgba(0,0,0,.65);color:#fff;font-size:.72rem}
 .quake-place{font-weight:600;margin-top:.5rem}
 .latest-place{font-size:1.15rem;font-weight:700;margin-top:.5rem}
 .setting{display:flex;align-items:center;justify-content:space-between;gap:.75rem;font-size:.875rem;margin:.6rem 0}
